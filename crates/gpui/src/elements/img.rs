@@ -266,13 +266,29 @@ pub(crate) fn forget_decoded(source: &Arc<Image>, cx: &mut App) {
 /// How late a timer may fire: Windows's thread pool timers fire on its 15.6 ms tick.
 const TIMER_LATENESS: Duration = Duration::from_millis(20);
 
-/// Draws the current view again on the first frame after `due`. A timer wakes a little before,
-/// as a timer alone can fire up to a tick late, and from then each frame checks the time, which
-/// draws nothing until the frame is due.
+/// How often animations are drawn again at most. A frame falls due on its own image's clock, and
+/// a dozen animations showing at once, each on its own, drew their window again on nearly every
+/// vsync: 240 times a second on a 240 Hz display, for a picker full of animated emotes. A frame
+/// due between two ticks is drawn on the next one, shared by them all, at most 16.7 ms late.
+const ANIMATION_TICK: Duration = Duration::from_nanos(1_000_000_000 / 60);
+
+/// The first animation tick at or after `due`, on one clock for every image in the app.
+fn on_tick(due: Instant) -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let epoch = *EPOCH.get_or_init(Instant::now);
+    let tick = ANIMATION_TICK.as_nanos();
+    let ticks = due.saturating_duration_since(epoch).as_nanos().div_ceil(tick);
+    epoch + Duration::from_nanos((ticks * tick) as u64)
+}
+
+/// Draws the current view again on the first frame after `due`, as it falls on an animation
+/// tick (`on_tick`). A timer wakes a little before, as a timer alone can fire up to a tick late,
+/// and from then each frame checks the time, which draws nothing until the frame is due.
 fn redraw_after(due: Instant, window: &mut Window, cx: &mut App) -> Task<()> {
     let Some(view) = window.current_view_if_any() else {
         return Task::ready(());
     };
+    let due = on_tick(due);
     window.spawn(cx, async move |cx| {
         let early = due
             .saturating_duration_since(Instant::now())
@@ -1073,5 +1089,23 @@ mod tests {
     #[test]
     fn a_still_image_has_one_frame_and_nothing_due() {
         assert_eq!(animation(&[50]).frame_at(Instant::now()), (0, None));
+    }
+
+    #[test]
+    fn frames_due_between_two_ticks_are_drawn_together_on_the_next() {
+        let start = super::on_tick(Instant::now());
+        // On a tick already, it's that one.
+        assert_eq!(super::on_tick(start), start);
+        // Anything up to the next tick waits for it, however many images it's for.
+        let next = super::on_tick(start + Duration::from_millis(1));
+        assert_eq!(next, start + super::ANIMATION_TICK);
+        assert_eq!(super::on_tick(start + Duration::from_millis(9)), next);
+        assert_eq!(super::on_tick(next - Duration::from_nanos(1)), next);
+        // So at most 60 a second, whatever the display's rate.
+        let mut drawn = std::collections::BTreeSet::new();
+        for millis in 0..1000 {
+            drawn.insert(super::on_tick(start + Duration::from_millis(millis)));
+        }
+        assert!(drawn.len() <= 61, "{} draws in a second", drawn.len());
     }
 }
