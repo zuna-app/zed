@@ -325,7 +325,7 @@ impl DirectWriteState {
                         font,
                         font_collection,
                         &components.factory,
-                        &this.system_font_collection,
+                        [&this.custom_font_collection, &this.system_font_collection],
                         &components.system_ui_font_name,
                     )
                 })?;
@@ -396,10 +396,14 @@ impl DirectWriteState {
         Ok(())
     }
 
+    /// A fallback family is looked for in the app's own fonts first, then the system's, and
+    /// its mapping names the collection it was found in: DirectWrite looks for a mapping's
+    /// families in the system's collection alone when it names none, so a font the app added
+    /// with `add_fonts` was never fallen back to.
     fn generate_font_fallbacks(
         fallbacks: &FontFallbacks,
         factory: &IDWriteFactory5,
-        system_font_collection: &IDWriteFontCollection1,
+        collections: [&IDWriteFontCollection1; 2],
     ) -> Result<Option<IDWriteFontFallback>> {
         let fallback_list = fallbacks.fallback_list();
         if fallback_list.is_empty() {
@@ -407,25 +411,30 @@ impl DirectWriteState {
         }
         unsafe {
             let builder = factory.CreateFontFallbackBuilder()?;
-            let font_set = &system_font_collection.GetFontSet()?;
+            let font_sets = collections.map(|collection| collection.GetFontSet().log_err());
             let mut unicode_ranges = Vec::new();
             for family_name in fallback_list {
                 let family_name = HSTRING::from(family_name);
-                let Some(fonts) = font_set
-                    .GetMatchingFonts(
-                        &family_name,
-                        DWRITE_FONT_WEIGHT_NORMAL,
-                        DWRITE_FONT_STRETCH_NORMAL,
-                        DWRITE_FONT_STYLE_NORMAL,
-                    )
-                    .log_err()
+                let Some((collection, font)) =
+                    collections
+                        .iter()
+                        .zip(&font_sets)
+                        .find_map(|(collection, font_set)| {
+                            let fonts = font_set
+                                .as_ref()?
+                                .GetMatchingFonts(
+                                    &family_name,
+                                    DWRITE_FONT_WEIGHT_NORMAL,
+                                    DWRITE_FONT_STRETCH_NORMAL,
+                                    DWRITE_FONT_STYLE_NORMAL,
+                                )
+                                .log_err()?;
+                            let font_face = fonts.GetFontFaceReference(0).ok()?;
+                            Some((*collection, font_face.CreateFontFace().log_err()?))
+                        })
                 else {
                     continue;
                 };
-                let Ok(font_face) = fonts.GetFontFaceReference(0) else {
-                    continue;
-                };
-                let font = font_face.CreateFontFace()?;
                 let mut count = 0;
                 font.GetUnicodeRanges(None, &mut count).ok();
                 if count == 0 {
@@ -442,7 +451,7 @@ impl DirectWriteState {
                 builder.AddMapping(
                     &unicode_ranges,
                     &[family_name.as_ptr()],
-                    None,
+                    collection,
                     None,
                     None,
                     1.0,
@@ -473,7 +482,7 @@ impl DirectWriteState {
         }: &Font,
         collection: &IDWriteFontCollection1,
         factory: &IDWriteFactory5,
-        system_font_collection: &IDWriteFontCollection1,
+        fallback_collections: [&IDWriteFontCollection1; 2],
         system_ui_font_name: &SharedString,
     ) -> Option<FontInfo> {
         const SYSTEM_UI_FONT_NAME: &str = ".SystemUIFont";
@@ -502,7 +511,7 @@ impl DirectWriteState {
                 let direct_write_features =
                     unsafe { Self::generate_font_features(factory, features).log_err()? };
                 let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
-                    Self::generate_font_fallbacks(fallbacks, factory, system_font_collection)
+                    Self::generate_font_fallbacks(fallbacks, factory, fallback_collections)
                         .log_err()
                         .flatten()
                 });
