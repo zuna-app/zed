@@ -831,6 +831,11 @@ impl DirectWriteState {
         components: &DirectWriteComponents,
         params: &RenderGlyphParams,
     ) -> Result<Bounds<DevicePixels>> {
+        if params.is_emoji
+            && let Some(bounds) = self.color_raster_bounds(components, params)
+        {
+            return Ok(bounds);
+        }
         let glyph_analysis = self.create_glyph_run_analysis(components, params)?;
 
         let texture_type = if params.subpixel_rendering {
@@ -855,6 +860,107 @@ impl DirectWriteState {
                 ),
             })
         }
+    }
+
+    /// A color glyph's bounds are its COLR layers' together, laid out as `rasterize_color` draws
+    /// them. A color font's base glyph needn't have an outline: Segoe UI Emoji's do, but every one
+    /// of Twemoji's is empty, so bounds taken from it were empty, and its emoji were never drawn,
+    /// leaving a gap in their line. `None` for a glyph with no COLR layers, whose outline it is.
+    fn color_raster_bounds(
+        &self,
+        components: &DirectWriteComponents,
+        params: &RenderGlyphParams,
+    ) -> Option<Bounds<DevicePixels>> {
+        let font = &self.fonts[params.font_id.0];
+        let glyph_id = [params.glyph_id.0 as u16];
+        let advance = [0.0];
+        let offset = [DWRITE_GLYPH_OFFSET::default()];
+        let glyph_run = DWRITE_GLYPH_RUN {
+            fontFace: ManuallyDrop::new(Some(unsafe { std::ptr::read(&***font.font_face) })),
+            fontEmSize: params.font_size.as_f32(),
+            glyphCount: 1,
+            glyphIndices: glyph_id.as_ptr(),
+            glyphAdvances: advance.as_ptr(),
+            glyphOffsets: offset.as_ptr(),
+            isSideways: BOOL(0),
+            bidiLevel: 0,
+        };
+        let transform = DWRITE_MATRIX {
+            m11: params.scale_factor,
+            m12: 0.0,
+            m21: 0.0,
+            m22: params.scale_factor,
+            dx: 0.0,
+            dy: 0.0,
+        };
+        let subpixel_shift = params
+            .subpixel_variant
+            .map(|v| v as f32 / SUBPIXEL_VARIANTS_X as f32);
+        let baseline_origin_x = subpixel_shift.x / params.scale_factor;
+        let baseline_origin_y = subpixel_shift.y / params.scale_factor;
+
+        let color_enumerator = unsafe {
+            components.factory.TranslateColorGlyphRun(
+                Vector2::new(baseline_origin_x, baseline_origin_y),
+                &glyph_run,
+                None,
+                DWRITE_GLYPH_IMAGE_FORMATS_COLR,
+                DWRITE_MEASURING_MODE_NATURAL,
+                Some(&transform),
+                0,
+            )
+        }
+        .ok()?;
+
+        let mut union: Option<RECT> = None;
+        loop {
+            let color_run = unsafe { &*color_enumerator.GetCurrentRun().log_err()? };
+            let image_format = color_run.glyphImageFormat & !DWRITE_GLYPH_IMAGE_FORMATS_TRUETYPE;
+            if image_format == DWRITE_GLYPH_IMAGE_FORMATS_COLR {
+                let color_analysis = unsafe {
+                    components.factory.CreateGlyphRunAnalysis(
+                        &color_run.Base.glyphRun as *const _,
+                        Some(&transform),
+                        DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
+                        DWRITE_MEASURING_MODE_NATURAL,
+                        DWRITE_GRID_FIT_MODE_DEFAULT,
+                        DWRITE_TEXT_ANTIALIAS_MODE_GRAYSCALE,
+                        baseline_origin_x,
+                        baseline_origin_y,
+                    )
+                }
+                .log_err()?;
+                let layer =
+                    unsafe { color_analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_ALIASED_1x1) }
+                        .log_err()?;
+                if layer.right > layer.left && layer.bottom > layer.top {
+                    union = Some(match union {
+                        None => layer,
+                        Some(union) => RECT {
+                            left: union.left.min(layer.left),
+                            top: union.top.min(layer.top),
+                            right: union.right.max(layer.right),
+                            bottom: union.bottom.max(layer.bottom),
+                        },
+                    });
+                }
+            }
+            let has_next = unsafe { color_enumerator.MoveNext() }
+                .map(|e| e.as_bool())
+                .unwrap_or(false);
+            if !has_next {
+                break;
+            }
+        }
+
+        let union = union?;
+        Some(Bounds {
+            origin: point(union.left.into(), union.top.into()),
+            size: size(
+                (union.right - union.left).into(),
+                (union.bottom - union.top).into(),
+            ),
+        })
     }
 
     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
